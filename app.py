@@ -46,7 +46,14 @@ NUMERIC_RANGES = {
     "YearsInCurrentRole": (0, 18),
     "YearsWithCurrManager": (0, 17),
 }
-CLUSTER_FEATURES = list(NUMERIC_RANGES.keys())
+NUMERIC_FEATURES = list(NUMERIC_RANGES.keys())
+
+# Categorical variables per the data dictionary. Per the brief, these are
+# encoded and included as clustering inputs (not just used for descriptive
+# profiling afterward).
+DEPARTMENT_CATEGORIES = ["Human Resources", "Research & Development", "Sales"]
+GENDER_CATEGORIES = ["Female", "Male"]
+CATEGORICAL_FEATURES = ["Department", "Gender"]
 
 FEATURE_LABELS = {
     "Age": "Age",
@@ -66,8 +73,8 @@ JOBLEVEL_LABELS = {1: "Entry", 2: "Junior", 3: "Mid", 4: "Senior", 5: "Executive
 SAT_LABELS = {1: "Low", 2: "Medium", 3: "High", 4: "Very High"}
 WLB_LABELS = {1: "Bad", 2: "Good", 3: "Better", 4: "Best"}
 
-# Traits used to build a descriptive persona name from a cluster's z-scores.
-# (negative_label, positive_label)
+# Traits used to build a descriptive persona name from a cluster's z-scores
+# on the numeric features. (negative_label, positive_label)
 TRAITS = {
     "Age": ("Younger", "More Tenured in Career"),
     "MonthlyIncome": ("Lower-Earning", "High-Earning"),
@@ -83,13 +90,24 @@ TRAITS = {
 
 RANDOM_STATE = 42
 K_RANGE = list(range(2, 11))  # k = 2 .. 10
-# The optimal k is chosen automatically (see choose_optimal_k below) rather
-# than hard-coded, but we exclude the trivial k=2 split by default since a
-# 2-way split essentially reproduces the binary Attrition label and offers
-# HR leadership little segmentation value versus a richer persona set.
+# The brief asks the app to "determine and justify" k but does not specify
+# a selection rule. We select the k (>= 3) with the highest silhouette
+# score, deliberately excluding the trivial k=2 split, which would just
+# reproduce the binary Attrition label and offer little segmentation value.
 MIN_BUSINESS_K = 3
 
-PALETTE = px_colors = [
+# Features with meaningfully skewed distributions (skewness > 1: a long
+# right-hand tail of high earners / veterans / senior staff pulling the
+# average up). We log1p-transform these before scaling so a small number
+# of extreme values don't disproportionately pull K-Means cluster centers
+# toward them. log1p (rather than plain log) safely handles the zeros
+# present in YearsAtCompany/TotalWorkingYears. Persona names, bullet
+# points, and KPI values still use the original, untransformed numbers so
+# descriptions stay human-readable — only the clustering math sees the
+# log scale.
+LOG_TRANSFORM_FEATURES = ["MonthlyIncome", "YearsAtCompany", "TotalWorkingYears", "JobLevel"]
+
+PALETTE = [
     "#0f62fe", "#8a3ffc", "#24a148", "#ff832b", "#da1e28",
     "#08bdba", "#d02670", "#4589ff", "#a56eff", "#009d9a",
 ]
@@ -124,6 +142,147 @@ EMOJI_LIBRARY = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# 2. DATA CLEANING
+# ---------------------------------------------------------------------------
+
+def load_and_clean_data(path=DATA_PATH):
+    """Load the raw CSV and defensively clean it for downstream modeling.
+
+    - Strips BOM / whitespace from column names and text values
+    - Coerces numeric columns, drops rows that fail to parse
+    - Normalizes categorical text (e.g. Attrition casing) and restricts
+      Department/Gender to their known valid categories
+    - Clips out-of-range rows per the published data dictionary
+    - Drops exact duplicate rows
+    """
+    df = pd.read_csv(path, encoding="utf-8-sig")
+    df.columns = [str(c).strip() for c in df.columns]
+
+    required_cols = NUMERIC_FEATURES + ["Attrition"] + CATEGORICAL_FEATURES
+    missing = [c for c in required_cols if c not in df.columns]
+    if missing:
+        raise ValueError(f"IBM_Dataset.csv is missing required column(s): {missing}")
+
+    for col in NUMERIC_FEATURES:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    for col in ["Attrition"] + CATEGORICAL_FEATURES:
+        df[col] = df[col].astype(str).str.strip()
+
+    df["Attrition"] = df["Attrition"].str.title()
+    df = df[df["Attrition"].isin(["Yes", "No"])]
+    df = df[df["Department"].isin(DEPARTMENT_CATEGORIES)]
+    df = df[df["Gender"].isin(GENDER_CATEGORIES)]
+
+    df = df.dropna(subset=required_cols).copy()
+
+    for col, (lo, hi) in NUMERIC_RANGES.items():
+        df = df[(df[col] >= lo) & (df[col] <= hi)]
+
+    df = df.drop_duplicates().reset_index(drop=True)
+
+    if len(df) < 20:
+        raise ValueError(
+            "Fewer than 20 valid employee records remain after data cleaning; "
+            "cannot reliably fit a clustering model."
+        )
+
+    return df
+
+
+# ---------------------------------------------------------------------------
+# 3. FEATURE ENCODING FOR CLUSTERING
+# ---------------------------------------------------------------------------
+
+def encode_categoricals(df):
+    """One-hot encode Department and binary-encode Gender.
+
+    Returns a DataFrame of 0/1 columns, always including every known
+    category (even if absent from `df`) so a single simulated row can be
+    encoded the same way as the full training set.
+    """
+    dept_dummies = pd.DataFrame(0, index=df.index, columns=[f"Dept_{d}" for d in DEPARTMENT_CATEGORIES])
+    for d in DEPARTMENT_CATEGORIES:
+        dept_dummies[f"Dept_{d}"] = (df["Department"] == d).astype(int)
+
+    gender_col = pd.DataFrame({"Gender_Male": (df["Gender"] == "Male").astype(int)}, index=df.index)
+
+    return pd.concat([dept_dummies, gender_col], axis=1)
+
+
+ENCODED_CATEGORICAL_COLUMNS = [f"Dept_{d}" for d in DEPARTMENT_CATEGORIES] + ["Gender_Male"]
+CLUSTER_MATRIX_COLUMNS = NUMERIC_FEATURES + ENCODED_CATEGORICAL_COLUMNS
+
+
+def build_cluster_matrix(df, fit_scaler=None):
+    """Build the full clustering feature matrix: log-transformed + scaled
+    numeric features, concatenated with one-hot/binary encoded categorical
+    features (left as 0/1, since they are already on a common scale).
+
+    If `fit_scaler` is None, fits and returns a new StandardScaler (used
+    at startup on the training data). Otherwise uses the provided,
+    already-fit scaler (used by the simulator on a single new row).
+    """
+    numeric = df[NUMERIC_FEATURES].copy()
+    for feat in LOG_TRANSFORM_FEATURES:
+        numeric[feat] = np.log1p(numeric[feat])
+
+    if fit_scaler is None:
+        scaler = StandardScaler()
+        numeric_scaled = scaler.fit_transform(numeric.values)
+    else:
+        scaler = fit_scaler
+        numeric_scaled = scaler.transform(numeric.values)
+
+    categorical = encode_categoricals(df).values
+
+    matrix = np.hstack([numeric_scaled, categorical])
+    return matrix, scaler
+
+
+# ---------------------------------------------------------------------------
+# 4. CLUSTERING PIPELINE
+# ---------------------------------------------------------------------------
+
+def compute_diagnostics(X_scaled, k_range=K_RANGE, random_state=RANDOM_STATE):
+    """Fit K-Means for each k and return WCSS (inertia) + silhouette score."""
+    rows = []
+    for k in k_range:
+        km = KMeans(n_clusters=k, n_init=10, random_state=random_state)
+        labels = km.fit_predict(X_scaled)
+        sil = silhouette_score(X_scaled, labels)
+        rows.append({"k": k, "wcss": km.inertia_, "silhouette": sil})
+    return pd.DataFrame(rows)
+
+
+def choose_optimal_k(diagnostics_df, min_k=MIN_BUSINESS_K):
+    """Pick the k (>= min_k) with the highest silhouette score."""
+    candidates = diagnostics_df[diagnostics_df["k"] >= min_k]
+    if candidates.empty:
+        candidates = diagnostics_df
+    best_row = candidates.loc[candidates["silhouette"].idxmax()]
+    return int(best_row["k"])
+
+
+def fit_final_model(df, X_scaled, k, random_state=RANDOM_STATE):
+    km = KMeans(n_clusters=k, n_init=10, random_state=random_state)
+    labels = km.fit_predict(X_scaled)
+    df = df.copy()
+    df["Cluster"] = labels
+    return df, km
+
+
+def compute_pca_3d(X_scaled, random_state=RANDOM_STATE):
+    pca = PCA(n_components=3, random_state=random_state)
+    coords = pca.fit_transform(X_scaled)
+    return coords, pca
+
+
+# ---------------------------------------------------------------------------
+# 5. PERSONA GENERATION
+# ---------------------------------------------------------------------------
+
 def assign_unique_emojis(cluster_traits):
     """Greedily assign each cluster the best-matching, still-unused emoji.
 
@@ -150,8 +309,6 @@ def assign_unique_emojis(cluster_traits):
             if best_score is None or score > best_score:
                 best_emoji, best_score = emoji, score
         if best_emoji is None:
-            # Should not happen unless k exceeds the library size, but fall
-            # back to a numbered marker to guarantee uniqueness regardless.
             best_emoji = f"🔹{cid}"
         used.add(best_emoji)
         assignment[cid] = best_emoji
@@ -173,114 +330,23 @@ def format_feature_value(feat, value):
     return f"{value:.1f}"
 
 
-# ---------------------------------------------------------------------------
-# 2. DATA CLEANING
-# ---------------------------------------------------------------------------
-
-def load_and_clean_data(path=DATA_PATH):
-    """Load the raw CSV and defensively clean it for downstream modeling.
-
-    - Strips BOM / whitespace from column names and text values
-    - Coerces numeric columns, drops rows that fail to parse
-    - Normalizes categorical text (e.g. Attrition casing)
-    - Clips out-of-range rows per the published data dictionary
-    - Drops exact duplicate rows
-    """
-    df = pd.read_csv(path, encoding="utf-8-sig")
-    df.columns = [str(c).strip() for c in df.columns]
-
-    required_cols = CLUSTER_FEATURES + ["Attrition", "Department", "Gender"]
-    missing = [c for c in required_cols if c not in df.columns]
-    if missing:
-        raise ValueError(f"IBM_Dataset.csv is missing required column(s): {missing}")
-
-    for col in CLUSTER_FEATURES:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    for col in ["Attrition", "Department", "Gender"]:
-        df[col] = df[col].astype(str).str.strip()
-
-    df["Attrition"] = df["Attrition"].str.title()
-    df = df[df["Attrition"].isin(["Yes", "No"])]
-
-    df = df.dropna(subset=required_cols).copy()
-
-    for col, (lo, hi) in NUMERIC_RANGES.items():
-        df = df[(df[col] >= lo) & (df[col] <= hi)]
-
-    df = df.drop_duplicates().reset_index(drop=True)
-
-    if len(df) < 20:
-        raise ValueError(
-            "Fewer than 20 valid employee records remain after data cleaning; "
-            "cannot reliably fit a clustering model."
-        )
-
-    return df
-
-
-# ---------------------------------------------------------------------------
-# 3. CLUSTERING PIPELINE
-# ---------------------------------------------------------------------------
-
-def compute_diagnostics(X_scaled, k_range=K_RANGE, random_state=RANDOM_STATE):
-    """Fit K-Means for each k and return WCSS (inertia) + silhouette score."""
-    rows = []
-    for k in k_range:
-        km = KMeans(n_clusters=k, n_init=10, random_state=random_state)
-        labels = km.fit_predict(X_scaled)
-        sil = silhouette_score(X_scaled, labels)
-        rows.append({"k": k, "wcss": km.inertia_, "silhouette": sil})
-    return pd.DataFrame(rows)
-
-
-def choose_optimal_k(diagnostics_df, min_k=MIN_BUSINESS_K):
-    """Pick the k (>= min_k) with the highest silhouette score.
-
-    Restricting to k >= min_k avoids collapsing to a trivial split while
-    still selecting the statistically best-supported richer segmentation.
-    """
-    candidates = diagnostics_df[diagnostics_df["k"] >= min_k]
-    if candidates.empty:
-        candidates = diagnostics_df
-    best_row = candidates.loc[candidates["silhouette"].idxmax()]
-    return int(best_row["k"])
-
-
-def fit_final_model(df, X_scaled, k, random_state=RANDOM_STATE):
-    km = KMeans(n_clusters=k, n_init=10, random_state=random_state)
-    labels = km.fit_predict(X_scaled)
-    df = df.copy()
-    df["Cluster"] = labels
-    return df, km
-
-
-def compute_pca_3d(X_scaled, random_state=RANDOM_STATE):
-    pca = PCA(n_components=3, random_state=random_state)
-    coords = pca.fit_transform(X_scaled)
-    return coords, pca
-
-
-# ---------------------------------------------------------------------------
-# 4. PERSONA GENERATION
-# ---------------------------------------------------------------------------
-
 def build_personas(df, overall_mean, overall_std, overall_attrition):
     """Build a descriptive persona (name, emoji, bullet points, KPIs) for
     every cluster present in df['Cluster'], derived entirely from the data
     so the app remains correct if the underlying dataset changes.
 
     Bullets are structured as {"text": ..., "color": "green"|"red"|None}:
-    green when the cluster's value is above the company average, red when
-    below — this is the same data that determines the persona's name, so
-    the bullets make that reasoning visible. Every persona gets a unique
-    emoji (see assign_unique_emojis)."""
+    - For every field except attrition, green = above the company average,
+      red = below average.
+    - For attrition specifically, this is inverted: green = below-average
+      (good/low risk), red = above-average (bad/high risk).
+    Every persona gets a unique emoji (see assign_unique_emojis)."""
     draft = {}
     cluster_traits = {}
     for cluster_id in sorted(df["Cluster"].unique()):
         cid = int(cluster_id)
         cdf = df[df["Cluster"] == cluster_id]
-        z = (cdf[CLUSTER_FEATURES].mean() - overall_mean) / overall_std
+        z = (cdf[NUMERIC_FEATURES].mean() - overall_mean) / overall_std
         z_sorted = z.reindex(z.abs().sort_values(ascending=False).index)
 
         name_parts = []
@@ -313,7 +379,7 @@ def build_personas(df, overall_mean, overall_std, overall_attrition):
         top_dept = cdf["Department"].mode().iat[0] if not cdf["Department"].mode().empty else "N/A"
 
         bullets = []
-        for feat in CLUSTER_FEATURES:
+        for feat in NUMERIC_FEATURES:
             cluster_val = float(cdf[feat].mean())
             pop_val = float(overall_mean[feat])
             color = "green" if cluster_val > pop_val else ("red" if cluster_val < pop_val else None)
@@ -323,6 +389,8 @@ def build_personas(df, overall_mean, overall_std, overall_attrition):
             )
             bullets.append({"text": text, "color": color})
 
+        # Attrition color is inverted relative to every other bullet:
+        # a LOWER-than-average attrition rate is the desirable outcome (green).
         attr_color = "red" if attr_rate > overall_attrition else ("green" if attr_rate < overall_attrition else None)
         bullets.append({
             "text": f"Attrition Rate: {attr_rate*100:.1f}% vs. company avg {overall_attrition*100:.1f}%",
@@ -348,13 +416,12 @@ def build_personas(df, overall_mean, overall_std, overall_attrition):
 
 
 # ---------------------------------------------------------------------------
-# 5. BUILD EVERYTHING ONCE AT STARTUP
+# 6. BUILD EVERYTHING ONCE AT STARTUP
 # ---------------------------------------------------------------------------
 
 df_clean = load_and_clean_data()
 
-scaler = StandardScaler()
-X_scaled_full = scaler.fit_transform(df_clean[CLUSTER_FEATURES].values)
+X_scaled_full, scaler = build_cluster_matrix(df_clean)
 
 diagnostics_df = compute_diagnostics(X_scaled_full)
 OPTIMAL_K = choose_optimal_k(diagnostics_df)
@@ -366,21 +433,21 @@ df_clustered["PC1"] = pca_coords[:, 0]
 df_clustered["PC2"] = pca_coords[:, 1]
 df_clustered["PC3"] = pca_coords[:, 2]
 
-OVERALL_MEAN = df_clustered[CLUSTER_FEATURES].mean()
-OVERALL_STD = df_clustered[CLUSTER_FEATURES].std().replace(0, 1)
+OVERALL_MEAN = df_clustered[NUMERIC_FEATURES].mean()
+OVERALL_STD = df_clustered[NUMERIC_FEATURES].std().replace(0, 1)
 OVERALL_ATTRITION = float((df_clustered["Attrition"] == "Yes").mean())
 
 PERSONAS = build_personas(df_clustered, OVERALL_MEAN, OVERALL_STD, OVERALL_ATTRITION)
 CLUSTER_IDS = sorted(PERSONAS.keys())
 CLUSTER_COLOR_MAP = {cid: PALETTE[i % len(PALETTE)] for i, cid in enumerate(CLUSTER_IDS)}
 
-# Centroids in the *original scaled feature space*, used by the simulator to
-# find the nearest cluster for a hypothetical employee.
+# Centroids in the *full encoded/scaled feature space*, used by the
+# simulator to find the nearest cluster for a hypothetical employee.
 CENTROIDS_SCALED = kmeans_model.cluster_centers_  # shape (k, n_features), ordered by cluster label 0..k-1
 
 
 # ---------------------------------------------------------------------------
-# 6. FIGURE BUILDERS
+# 7. FIGURE BUILDERS
 # ---------------------------------------------------------------------------
 
 def make_diagnostics_figure(diag_df, optimal_k):
@@ -441,7 +508,7 @@ def make_3d_scatter(df_plot, highlight_cluster=None):
 
 
 # ---------------------------------------------------------------------------
-# 7. DASH APP
+# 8. DASH APP
 # ---------------------------------------------------------------------------
 
 app = Dash(
@@ -466,8 +533,8 @@ def kpi_card(title, value, subtitle=None, color="primary"):
 
 
 def render_bullets(bullets):
-    """Render structured persona bullets, coloring above-average data points
-    green and below-average data points red."""
+    """Render structured persona bullets, coloring above-average data
+    points green and below-average red (inverted for attrition)."""
     items = []
     for b in bullets:
         style = {}
@@ -562,7 +629,7 @@ def segmentation_tab():
 
 def simulator_tab():
     sliders = []
-    for feat in CLUSTER_FEATURES:
+    for feat in NUMERIC_FEATURES:
         lo, hi = NUMERIC_RANGES[feat]
         default = int(round(OVERALL_MEAN[feat]))
         step = 100 if feat == "MonthlyIncome" else 1
@@ -577,6 +644,31 @@ def simulator_tab():
             ),
         ], className="mb-4"))
 
+    # Department and Gender are clustering inputs too (per the brief's
+    # instruction to encode categorical variables), so the simulator needs
+    # a way to set them. Sliders don't apply to categories, so we use
+    # dropdowns for these two instead.
+    categorical_inputs = html.Div([
+        html.Div([
+            html.Label("Department", className="fw-semibold small"),
+            dcc.Dropdown(
+                id="sim-department",
+                options=[{"label": d, "value": d} for d in DEPARTMENT_CATEGORIES],
+                value=DEPARTMENT_CATEGORIES[0],
+                clearable=False,
+            ),
+        ], className="mb-4"),
+        html.Div([
+            html.Label("Gender", className="fw-semibold small"),
+            dcc.Dropdown(
+                id="sim-gender",
+                options=[{"label": g, "value": g} for g in GENDER_CATEGORIES],
+                value=GENDER_CATEGORIES[0],
+                clearable=False,
+            ),
+        ], className="mb-4"),
+    ])
+
     return dbc.Container([
         html.H4("Cluster Assignment Simulator", className="mt-4 mb-1"),
         html.P(
@@ -587,7 +679,7 @@ def simulator_tab():
             className="text-muted",
         ),
         dbc.Row([
-            dbc.Col(html.Div(sliders), md=6),
+            dbc.Col(html.Div([categorical_inputs] + sliders), md=6),
             dbc.Col(html.Div(id="simulator-output"), md=6),
         ], className="g-4"),
     ], fluid=True)
@@ -605,7 +697,7 @@ app.layout = dbc.Container([
 
 
 # ---------------------------------------------------------------------------
-# 8. CALLBACKS
+# 9. CALLBACKS
 # ---------------------------------------------------------------------------
 
 @app.callback(Output("tab-content", "children"), Input("main-tabs", "value"))
@@ -661,17 +753,22 @@ def update_segmentation_view(selected_cluster):
 @app.callback(
     Output("simulator-output", "children"),
     Input({"type": "sim-slider", "index": ALL}, "value"),
+    Input("sim-department", "value"),
+    Input("sim-gender", "value"),
     State({"type": "sim-slider", "index": ALL}, "id"),
 )
-def run_simulator(values, ids):
-    if not values or any(v is None for v in values):
-        return dbc.Alert("Adjust the sliders to simulate an employee.", color="secondary")
+def run_simulator(slider_values, department, gender, slider_ids):
+    if not slider_values or any(v is None for v in slider_values) or not department or not gender:
+        return dbc.Alert("Adjust the inputs to simulate an employee.", color="secondary")
 
-    feat_order = [i["index"] for i in ids]
-    input_dict = dict(zip(feat_order, values))
-    x_row = np.array([[input_dict[f] for f in CLUSTER_FEATURES]])
+    feat_order = [i["index"] for i in slider_ids]
+    input_dict = dict(zip(feat_order, slider_values))
+    row = {f: input_dict[f] for f in NUMERIC_FEATURES}
+    row["Department"] = department
+    row["Gender"] = gender
+    x_row_df = pd.DataFrame([row])
 
-    x_scaled = scaler.transform(x_row)
+    x_scaled, _ = build_cluster_matrix(x_row_df, fit_scaler=scaler)
     distances = np.linalg.norm(CENTROIDS_SCALED - x_scaled, axis=1)
     predicted_cluster = int(np.argmin(distances))
 
@@ -702,7 +799,7 @@ def run_simulator(values, ids):
 
 
 # ---------------------------------------------------------------------------
-# 9. ENTRY POINT
+# 10. ENTRY POINT
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
